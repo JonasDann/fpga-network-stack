@@ -316,7 +316,22 @@ void process_retransmissions(
 	switch (rt_state)
 	{
 	case MAIN:
-		if (!rx2retrans_upd.empty())
+		// Inserts must outrank RX updates: an update for a response whose own request
+		// has not been inserted yet pairs with the wrong (or no) list entry, and the
+		// recovered local address then routes that response to the wrong dest stream
+		// (permanently one-behind on an in-order QP once the late insert lands).
+		// An early insert is always safe (entries are only consulted by updates), and
+		// inserts are once-per-request while updates are once-per-packet, so updates
+		// are delayed by at most one insert and cannot be starved.
+		if (!tx2retrans_insertRequest.empty() && !freeListFifo.empty())
+		{
+			newMetaIdx = freeListFifo.read();					// check whether we still have place to insert into `retrans meta table`
+			tx2retrans_insertRequest.read(insert);
+			pointerReqFifo.write(pointerReq(insert.qpn, true));	// enquire whether we have previous req for this qpn
+			rt_state = INSERT_0;
+			std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: inserting new meta, psn " << std::hex << insert.psn << ", occupying pointer " << newMetaIdx << std::endl;
+		}
+		else if (!rx2retrans_upd.empty())
 		{
 			rx2retrans_upd.read(update);
 			pointerReqFifo.write(pointerReq(update.qpn, true)); // enquire whether we have previous req for this qpn
@@ -337,14 +352,6 @@ void process_retransmissions(
 			// Uses always head psn
 			pointerReqFifo.write(pointerReq(retrans.qpn)); 		// enquire whether we have previous req for this qpn
 			rt_state = TIMER_RETRANS_0;
-		}
-		else if (!tx2retrans_insertRequest.empty() && !freeListFifo.empty())
-		{
-			newMetaIdx = freeListFifo.read();					// check whether we still have place to insert into `retrans meta table`
-			tx2retrans_insertRequest.read(insert);
-			pointerReqFifo.write(pointerReq(insert.qpn, true));	// enquire whether we have previous req for this qpn
-			rt_state = INSERT_0;
-			std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: inserting new meta, psn " << std::hex << insert.psn << ", occupying pointer " << newMetaIdx << std::endl;
 		}
 		break;
 	case INSERT_0:
