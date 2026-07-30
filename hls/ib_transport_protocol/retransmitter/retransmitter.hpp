@@ -34,6 +34,13 @@ using namespace hls;
 
 const uint32_t META_TABLE_SIZE = 2000;
 
+// laddr forwarded to rx_exh_fsm when an update finds no matching list entry ("should
+// not happen" branches below). The dest nibble (laddr[51:48], see the SQ packing in
+// roce_stack.sv) is set to 0xF, an out-of-range dest that axis_mux_user_rq sinks.
+// It must NOT be 0: laddr 0 decodes as dest 0 and silently injects the packet's whole
+// message into dest stream 0.
+const ap_uint<64> RETRANS_INIT_POISON_LADDR = ((ap_uint<64>)0xF) << 48;
+
 struct retransEvent;
 
 struct retransUpdate
@@ -404,6 +411,16 @@ void process_retransmissions(
 			{
 				// this should not happen
 				std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: state UPDATE_0 invalid meta entry" << std::endl;
+				// Pairing invariant: rx_exh_fsm consumes one retrans2rx_init entry for every
+				// accepted non-NAK FIRST/ONLY/ACK. An update that finds no outstanding entry
+				// must still produce one, or all later inits pair with the wrong packet and
+				// every subsequent read response is routed to the wrong dest stream. The
+				// poison laddr routes the orphaned data to an out-of-range dest that the
+				// user mux sinks, instead of corrupting dest stream 0.
+				if(update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_ONLY || update.op_code == RC_ACK)
+				{
+					retrans2rx_init.write(retransRdInit(RETRANS_INIT_POISON_LADDR, 0, 0));
+				}
 				// Release lock
 				pointerUpdFifo.write(pointerUpdate(update.qpn, ptrMeta));
 				rt_state = MAIN;
@@ -418,7 +435,13 @@ void process_retransmissions(
             if(!meta.valid) {
                 // Invalid state
                 std::cout << "[PROCESS RETRANSMISSION " << INSTID << "]: state UPDATE_1 invalid state" << std::endl;
-                break;
+                // Same pairing invariant as in UPDATE_0. Do not break here: the pointer
+                // update below must run to release the lock taken in UPDATE_0, otherwise
+                // the pointer table deadlocks and the whole RX pipeline freezes.
+                if(update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_ONLY || update.op_code == RC_ACK)
+                {
+                    retrans2rx_init.write(retransRdInit(RETRANS_INIT_POISON_LADDR, 0, 0));
+                }
             } else {
                 // Address forwarding
                 if(update.op_code == RC_RDMA_READ_RESP_FIRST || update.op_code == RC_RDMA_READ_RESP_ONLY || update.op_code == RC_ACK) 
