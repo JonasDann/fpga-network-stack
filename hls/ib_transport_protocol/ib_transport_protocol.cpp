@@ -540,7 +540,13 @@ void rx_exh_fsm(
 #endif
 			if (meta.op_code == RC_RDMA_READ_RESP_ONLY || meta.op_code == RC_RDMA_READ_RESP_FIRST || meta.op_code == RC_ACK)
 			{
-				consumeReadInit = true;
+				// Must mirror rx_ibh_fsm's retransmitter-update gate (isResponse && !isNak)
+				// exactly: NAK-flagged packets produce no retrans2rx_init entry, so they must
+				// not consume one either. retrans2rx_init is a single FIFO shared by all QPs;
+				// one unmatched consume shifts it permanently and every later read response
+				// is written with the previous request's local address (wrong dest stream).
+				AckExHeader<WIDTH> ackHeader = exHeader.getAckHeader();
+				consumeReadInit = !ackHeader.isNAK();
 				//rx_readReqAddr_pop_req.write(mqPopReq(meta.dest_qp));
 			}
 			pe_fsmState = DMA_META;
@@ -751,9 +757,14 @@ void rx_exh_fsm(
 			// [BTH][AETH]
 			AckExHeader<WIDTH> ackHeader = exHeader.getAckHeader();
 
-            m_axis_rx_ack_meta.write(ackMeta(meta.op_code, meta.dest_qp(19,0), readReqInit.host,
+			// NAK'd ACKs consume no retrans2rx_init entry (readReqInit is stale) and must not
+			// complete the request; the ACK after the retransmission carries the completion.
+			if (!ackHeader.isNAK())
+			{
+				m_axis_rx_ack_meta.write(ackMeta(meta.op_code, meta.dest_qp(19,0), readReqInit.host,
                     readReqInit.laddr(51,48), readReqInit.laddr(53,52),
                     readReqInit.lst));
+			}
 
 			std::cout << "[RX EXH FSM " << INSTID << "]: syndrome: " << std::hex << ackHeader.getSyndrome() << std::endl;
 #ifdef RETRANS_EN
